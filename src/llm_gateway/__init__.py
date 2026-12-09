@@ -95,6 +95,20 @@ from .residency import residency_report
 from .router import Completion, LLMError, complete, complete_with_usage
 from .safety import CompositeRedactor, ProtectedValues, safe_privacy
 from .streaming import stream_chat
+from .task_router import (
+    CandidateReport,
+    InMemoryLearner,
+    LatencyBook,
+    OutcomeRecorder,
+    QualityEntry,
+    QualityTable,
+    RoutingDecision,
+    ShadowResult,
+    TaskProfile,
+    TaskRegistry,
+    resolve_chain,
+    shadow_route,
+)
 from .tool_validation import ToolCallIssue, check_tool_calls, tool_error_message
 from .types import (
     AssistantMessage,
@@ -126,6 +140,18 @@ from .untrusted import (
 )
 
 __all__ = [
+    "CandidateReport",
+    "InMemoryLearner",
+    "LatencyBook",
+    "OutcomeRecorder",
+    "QualityEntry",
+    "QualityTable",
+    "RoutingDecision",
+    "ShadowResult",
+    "TaskProfile",
+    "TaskRegistry",
+    "resolve_chain",
+    "shadow_route",
     "Provenance",
     "ActionGuard",
     "ActionLog",

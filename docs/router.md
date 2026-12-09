@@ -19,7 +19,10 @@ network, no learning unless the app turns it on.
 `shadow_route()` runs the same decision next to the chain the app really uses
 and records it on the span (`llm_gateway.router.*`); it never changes the
 chain and never raises. With no `TaskProfile`, `resolve_chain()` returns the
-app's chain untouched.
+app's chain untouched. If a profile is given and every candidate is filtered,
+`resolve_chain()` raises `PolicyViolationError` (with `exclusions`); it never
+returns a model a hard filter excluded. If the router itself fails in shadow
+mode, `ShadowResult.error` is set and `differs` is False.
 
 ## Determinism table
 

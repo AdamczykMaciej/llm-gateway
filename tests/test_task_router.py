@@ -6,7 +6,13 @@ import random
 
 import pytest
 
-from llm_gateway import GatewayConfig, ProviderMetadata, ProviderPolicy, breaker
+from llm_gateway import (
+    GatewayConfig,
+    PolicyViolationError,
+    ProviderMetadata,
+    ProviderPolicy,
+    breaker,
+)
 from llm_gateway.pricing import ModelPrice
 from llm_gateway.routing import RequestProfile, plan_chain
 from llm_gateway.task_router import (
@@ -460,9 +466,83 @@ def test_no_profile_leaves_the_chain_exactly_as_before():
     assert _plan(cfg) == before
 
 
-def test_resolve_chain_with_profile_routes_and_falls_back_when_empty():
+def test_resolve_chain_with_profile_routes():
     cfg = _config()
     p = TaskProfile("t", quality=0, cost=1, latency=0)
     assert resolve_chain(["a"], p, candidates=[BIG, CHEAP], config=cfg) == ["openai", "vertex"]
-    none = TaskProfile("t", allowed_models=())
-    assert resolve_chain(["a", "b"], none, candidates=[CHEAP], config=cfg) == ["a", "b"]
+
+
+def test_resolve_chain_never_returns_a_filtered_model():
+    cfg = _config(require_residency="eu")
+    p = TaskProfile("t", allowed_models=("openai/cheap-m",))
+    with pytest.raises(PolicyViolationError) as exc:
+        resolve_chain(["openai", "anthropic"], p, candidates=[CHEAP], config=cfg)
+    assert "openai/cheap-m" in exc.value.exclusions
+    with pytest.raises(PolicyViolationError):
+        resolve_chain(["a"], p, candidates=[], config=cfg)
+    assert resolve_chain(["openai", "anthropic"], None, candidates=[CHEAP], config=cfg) == [
+        "openai",
+        "anthropic",
+    ]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1, True, "5"])
+def test_latency_priors_validated(bad):
+    with pytest.raises(ValueError):
+        LatencyBook({"openai/cheap-m": bad})
+
+
+def test_duplicate_candidates_independent_of_order():
+    a = Candidate("openai", "cheap-m", 8_000)
+    b = Candidate("openai", "cheap-m", 200_000)
+    c = Candidate("openai", "cheap-m")
+    p = TaskProfile("t", min_context_tokens=100_000)
+    for order in ([a, b, c], [c, b, a], [b, a, c]):
+        d = route(p, order, config=_config())
+        assert d.keys == ("openai/cheap-m",) and d.chain[0].context_tokens == 200_000
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        {"t": {"a/b": True}},
+        {"t": {"a/b": "0.5"}},
+        {"t": {"a/b": None}},
+        {"t": {"a/b": {"samples": 3}}},
+        {"t": {"a/b": {"value": 0.5, "samples": "x"}}},
+        {"t": {"a/b": {"value": 0.5, "samples": 1.5}}},
+        {"t": {"a/b": {"value": 0.5, "source": 3}}},
+    ],
+)
+def test_quality_table_consistent_value_errors(bad):
+    with pytest.raises(ValueError):
+        QualityTable.from_mapping(bad)
+
+
+def test_quality_table_warns_on_unknown_task(caplog):
+    with caplog.at_level("WARNING", logger="llm_gateway"):
+        t = QualityTable.from_mapping({"scorng": {"a/b": 0.5}}, known_tasks=["scoring"])
+    assert "unknown task 'scorng'" in caplog.text and len(t) == 1
+
+
+def test_shadow_failure_is_explicit_not_a_difference():
+    span = _FakeSpan()
+    res = shadow_route(
+        TaskProfile("t"), [CHEAP], ["x/y"], span=span, config=_config(), is_open=lambda p, m: 1 / 0
+    )
+    assert res.error == "ZeroDivisionError" and res.differs is False
+    assert span.attrs["llm_gateway.router.error"] == "ZeroDivisionError"
+    assert span.attrs["llm_gateway.router.differs"] is False
+
+
+def test_learner_key_cap_evicts_least_recently_updated():
+    learner = InMemoryLearner(enabled=True, max_keys=2)
+    learner.record_outcome("t", "a", Signal("success"))
+    learner.record_outcome("t", "b", Signal("success"))
+    learner.record_outcome("t", "a", Signal("success"))  # a is now most recent
+    learner.record_outcome("t", "c", Signal("success"))  # evicts b
+    assert learner.get("t", "b") is None
+    assert learner.get("t", "a") is not None and learner.get("t", "c") is not None
+    with pytest.raises(ValueError):
+        InMemoryLearner(max_keys=0)

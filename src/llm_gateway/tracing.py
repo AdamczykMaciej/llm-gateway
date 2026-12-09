@@ -313,6 +313,7 @@ def record_routing_decision(
     chain: Sequence[str],
     current: Sequence[str],
     differs: bool,
+    error: str | None = None,
 ) -> None:
     """Span attributes for a task-router shadow decision. Never raises; holds
     no request content."""
@@ -324,5 +325,7 @@ def record_routing_decision(
         span.set_attribute("llm_gateway.router.chain", list(chain))
         span.set_attribute("llm_gateway.router.current", list(current))
         span.set_attribute("llm_gateway.router.differs", differs)
+        if error:
+            span.set_attribute("llm_gateway.router.error", error)
     except Exception:  # noqa: BLE001 — tracing must never break the real request
         pass

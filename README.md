@@ -2214,6 +2214,10 @@ elsewhere:
 | `RoutableModel` | One `provider/model` pair a call may reach, with its worst-case cost (`None` if unpriced); see `routable_models()` and `estimate_max_cost()` |
 | `BudgetCheck` | The `ProviderPolicy(budget_check=...)` hook protocol: called before each attempt with provider, model and estimated worst-case cost; return falsy to skip that provider |
 | `AttemptHook` | The `on_attempt` callback type: a sync or async callable taking an `AttemptReport` |
+| `TaskProfile`, `TaskRegistry`, `RoutingDecision`, `CandidateReport`, `ShadowResult` | Task router types (see "Task-aware router"); `Candidate`, `Signal` and `route()` live in `llm_gateway.task_router` |
+| `QualityTable`, `QualityEntry`, `LatencyBook` | The router's quality and latency data |
+| `InMemoryLearner`, `OutcomeRecorder` | Opt-in learning hook (off by default) and its interface |
+| `resolve_chain()`, `shadow_route()` | Routed provider order (raises `PolicyViolationError` if every candidate is filtered) and shadow mode |
 | `ToolCall` | A tool call in a `ChatResult` / `StreamDelta`: `id`, `name`, parsed `arguments` |
 | `ToolCallIssue` | One problem `check_tool_calls()` found (`kind`, tool, argument paths, never values) |
 | `ApprovalDenied` | A call `gate_tool_calls()` refused; `message()` is a `role: "tool"` message to feed back |

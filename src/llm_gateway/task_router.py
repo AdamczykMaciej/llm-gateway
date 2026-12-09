@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,7 @@ from opentelemetry import trace
 from . import breaker
 from .capabilities import missing_capabilities, openai_compat_capabilities
 from .config import GatewayConfig
+from .errors import PolicyViolationError
 from .lifecycle import is_retired, retired_reason
 from .policy import ProviderPolicy, compliance_reasons, metadata_for
 from .pricing import lookup_price, worst_case_cost_usd
@@ -123,15 +125,18 @@ class TaskRegistry:
             self.register(profile)
 
     def register(self, profile: TaskProfile) -> None:
+        """Add or replace a profile by its name."""
         self._profiles[profile.name] = profile
 
     def get(self, name: str) -> TaskProfile:
+        """The profile registered under `name`; KeyError if unknown."""
         try:
             return self._profiles[name]
         except KeyError:
             raise KeyError(f"unknown task {name!r}; registered: {sorted(self._profiles)}") from None
 
     def names(self) -> list[str]:
+        """Registered task names, sorted."""
         return sorted(self._profiles)
 
 
@@ -179,6 +184,31 @@ class QualityLike(Protocol):
     def get(self, task: str, key: str) -> QualityEntry | None: ...
 
 
+def _number(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{what} must be a number, got {type(value).__name__}")
+    return float(value)
+
+
+def _entry_from(raw: Any) -> "QualityEntry":
+    if isinstance(raw, QualityEntry):
+        return raw
+    if isinstance(raw, Mapping):
+        extra = set(raw) - {"value", "samples", "source"}
+        if extra:
+            raise ValueError(f"unknown field(s) {sorted(extra)}")
+        if "value" not in raw:
+            raise ValueError("missing 'value'")
+        samples = _number(raw.get("samples", 0), "samples")
+        if samples != int(samples):
+            raise ValueError("samples must be a whole number")
+        source = raw.get("source", "")
+        if not isinstance(source, str):
+            raise ValueError("source must be a string")
+        return QualityEntry(_number(raw["value"], "value"), int(samples), source)
+    return QualityEntry(_number(raw, "value"))
+
+
 class QualityTable:
     """Quality priors keyed by (task, `provider/model`). Plain data, loadable
     from a mapping or JSON file and overridable by the app. A missing entry
@@ -188,6 +218,7 @@ class QualityTable:
         self._entries: dict[tuple[str, str], QualityEntry] = dict(entries or {})
 
     def get(self, task: str, key: str) -> QualityEntry | None:
+        """The entry for the task and `provider/model` (or bare model), or None."""
         entry = self._entries.get((task, key))
         if entry is None:
             # A bare model name (no provider) applies to every provider.
@@ -195,6 +226,7 @@ class QualityTable:
         return entry
 
     def set(self, task: str, key: str, entry: QualityEntry) -> None:
+        """Add or replace one entry."""
         self._entries[(task, key)] = entry
 
     def overridden_by(self, other: "QualityTable") -> "QualityTable":
@@ -207,32 +239,38 @@ class QualityTable:
         return len(self._entries)
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> "QualityTable":
-        """`{"task": {"provider/model": 0.8 | {"value": .., "samples": .., "source": ..}}}`."""
+    def from_mapping(
+        cls, data: Mapping[str, Any], *, known_tasks: Iterable[str] | None = None
+    ) -> "QualityTable":
+        """`{"task": {"provider/model": 0.8 | {"value": .., "samples": .., "source": ..}}}`.
+
+        Every malformed shape raises `ValueError` (booleans and strings are
+        not numbers). With `known_tasks`, a task not in it is logged as a
+        warning (likely a typo) but still loaded."""
+        if not isinstance(data, Mapping):
+            raise ValueError("quality table must be a mapping of task -> models")
+        known = None if known_tasks is None else set(known_tasks)
         table = cls()
         for task, models in data.items():
+            if known is not None and task not in known:
+                logger.warning("llm_gateway quality table has entries for unknown task %r", task)
             if not isinstance(models, Mapping):
                 raise ValueError(f"quality table: task {task!r} must map models to entries")
             for key, raw in models.items():
-                if isinstance(raw, QualityEntry):
-                    entry = raw
-                elif isinstance(raw, Mapping):
-                    extra = set(raw) - {"value", "samples", "source"}
-                    if extra:
-                        raise ValueError(f"quality table: unknown field(s) {sorted(extra)}")
-                    entry = QualityEntry(
-                        float(raw["value"]), int(raw.get("samples", 0)), str(raw.get("source", ""))
-                    )
-                else:
-                    entry = QualityEntry(float(raw))
+                try:
+                    entry = _entry_from(raw)
+                except (TypeError, KeyError, ValueError) as exc:
+                    raise ValueError(f"quality table: bad entry {task!r}/{key!r}: {exc}") from None
                 table.set(str(task), str(key), entry)
         return table
 
     @classmethod
     def from_json(cls, path: str | Path) -> "QualityTable":
+        """Load a table from a JSON file (see `from_mapping`)."""
         return cls.from_mapping(json.loads(Path(path).read_text(encoding="utf-8")))
 
     def to_mapping(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """The table as plain data, the shape `from_mapping` reads."""
         out: dict[str, dict[str, dict[str, Any]]] = {}
         for (task, key), e in sorted(self._entries.items()):
             out.setdefault(task, {})[key] = {
@@ -251,14 +289,25 @@ class LatencyBook:
         if not 0.0 < alpha <= 1.0:
             raise ValueError("alpha must be in (0, 1]")
         self._alpha = alpha
-        self._ms: dict[str, float] = {k: float(v) for k, v in (priors or {}).items()}
+        self._ms: dict[str, float] = {}
+        for key, value in (priors or {}).items():
+            ms = (
+                float(value)
+                if isinstance(value, int | float) and not isinstance(value, bool)
+                else math.nan
+            )
+            if not math.isfinite(ms) or ms < 0:
+                raise ValueError(f"latency prior for {key!r} must be a finite number >= 0")
+            self._ms[key] = ms
         self._lock = threading.Lock()
 
     def get(self, key: str) -> float | None:
+        """Latency in ms for a `provider/model`, or None when unknown."""
         with self._lock:
             return self._ms.get(key)
 
     def observe(self, key: str, latency_ms: float) -> None:
+        """Fold one observed latency into the EWMA; NaN, inf and negatives are ignored."""
         if not math.isfinite(latency_ms) or latency_ms < 0:
             return
         with self._lock:
@@ -288,6 +337,8 @@ class CandidateReport:
 
 @dataclass(frozen=True)
 class RoutingDecision:
+    """The router's answer: the ordered chain and one report per candidate."""
+
     task: str
     chain: tuple[Candidate, ...]
     """Best first, then fallbacks."""
@@ -296,10 +347,12 @@ class RoutingDecision:
 
     @property
     def keys(self) -> tuple[str, ...]:
+        """The chain as `provider/model` strings."""
         return tuple(c.key for c in self.chain)
 
     @property
     def best(self) -> Candidate | None:
+        """The first candidate in the chain, or None when nothing qualified."""
         return self.chain[0] if self.chain else None
 
     def provider_order(self) -> list[str]:
@@ -307,6 +360,7 @@ class RoutingDecision:
         return list(dict.fromkeys(c.provider for c in self.chain))
 
     def explain(self) -> str:
+        """A readable account of the decision: ranks, score parts, filter reasons."""
         lines = [f"task={self.task} chain={', '.join(self.keys) or '<empty>'}"]
         for r in self.reports:
             if r.filtered:
@@ -320,6 +374,7 @@ class RoutingDecision:
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
+        """The decision as JSON-serialisable data."""
         return {
             "task": self.task,
             "chain": list(self.keys),
@@ -392,6 +447,18 @@ def _filter_reasons(
     return reasons
 
 
+def _dedupe(candidates: Sequence[Candidate]) -> list[Candidate]:
+    """One candidate per key, independent of input order: the largest known
+    context window wins (an unknown window counts as smallest). The result is
+    in first-seen key order; ranking does not depend on it."""
+    best: dict[str, Candidate] = {}
+    for cand in candidates:
+        old = best.get(cand.key)
+        if old is None or (cand.context_tokens or -1) > (old.context_tokens or -1):
+            best[cand.key] = cand
+    return list(best.values())
+
+
 def _min_max_inverse(value: float, lo: float, hi: float) -> float:
     """1.0 for the smallest value, 0.0 for the largest; 1.0 when all are equal."""
     return 1.0 if hi <= lo else (hi - value) / (hi - lo)
@@ -418,7 +485,7 @@ def route(
     if profile.residency:
         effective = effective.narrowed_by(ProviderPolicy(residency=profile.residency))
 
-    unique = list({c.key: c for c in candidates}.values())
+    unique = _dedupe(candidates)
     survivors: list[Candidate] = []
     reports: dict[str, CandidateReport] = {}
     for cand in unique:
@@ -507,12 +574,25 @@ def resolve_chain(
 ) -> list[str]:
     """The provider order to use. With no `profile` (or no `candidates`) it is
     `provider_order` unchanged, exactly as before this module existed. With
-    both, it is the routed chain as provider ids; if nothing qualifies it
-    falls back to `provider_order` rather than emptying the chain."""
+    both, it is the routed chain as provider ids.
+
+    Raises `PolicyViolationError` (with `exclusions` naming each filtered
+    `provider/model` and why) when every candidate is filtered: it never
+    returns a provider that a hard filter excluded, and never falls back to
+    `provider_order`."""
     if profile is None or candidates is None:
         return list(provider_order)
-    order = route(profile, candidates, **route_kwargs).provider_order()
-    return order or list(provider_order)
+    decision = route(profile, candidates, **route_kwargs)
+    order = decision.provider_order()
+    if not order:
+        exclusions = {r.key: r.filtered for r in decision.reports if r.filtered}
+        detail = "; ".join(f"{k}: {', '.join(v)}" for k, v in exclusions.items())
+        raise PolicyViolationError(
+            f"No candidate qualifies for task {profile.name!r}. "
+            f"Excluded: {detail or 'no candidates'}.",
+            exclusions,
+        )
+    return order
 
 
 # --------------------------------------------------------------------------- shadow
@@ -525,13 +605,19 @@ class ShadowResult:
 
     decision: RoutingDecision
     current: tuple[str, ...]
+    error: str | None = None
+    """Set when the router itself failed; the decision is then empty."""
 
     @property
     def would_pick(self) -> str | None:
+        """The `provider/model` the router would pick first, or None."""
         return self.decision.keys[0] if self.decision.chain else None
 
     @property
     def differs(self) -> bool:
+        """True when the router's first pick differs from the app's; False if it failed."""
+        if self.error is not None:
+            return False
         return self.decision.keys[:1] != self.current[:1]
 
 
@@ -548,12 +634,14 @@ def shadow_route(
     "router would pick X". It never changes `current` and never raises: a
     router failure is logged and yields an empty decision."""
     current_keys = tuple(current)
+    error: str | None = None
     try:
         decision = route(profile, candidates, **route_kwargs)
-    except Exception:  # noqa: BLE001 — shadow mode must never break the real request
+    except Exception as exc:  # noqa: BLE001 — shadow mode must never break the real request
         logger.warning("llm_gateway task router shadow failed task=%s", profile.name, exc_info=True)
         decision = RoutingDecision(profile.name, (), ())
-    result = ShadowResult(decision, current_keys)
+        error = type(exc).__name__
+    result = ShadowResult(decision, current_keys, error)
     record_routing_decision(
         span if span is not None else trace.get_current_span(),
         task=profile.name,
@@ -561,6 +649,7 @@ def shadow_route(
         chain=decision.keys,
         current=current_keys,
         differs=result.differs,
+        error=error,
     )
     logger.debug(
         "llm_gateway task router shadow task=%s would_pick=%s current=%s",
@@ -589,7 +678,9 @@ class Signal:
 class OutcomeRecorder(Protocol):
     """The phase-2 interface: the app reports how a task went on a model."""
 
-    def record_outcome(self, task: str, model: str, signal: Signal) -> None: ...
+    def record_outcome(self, task: str, model: str, signal: Signal) -> None:
+        """Record one outcome signal for a task on a model."""
+        ...
 
 
 class InMemoryLearner:
@@ -611,17 +702,22 @@ class InMemoryLearner:
         enabled: bool = False,
         prior_strength: float = 10.0,
         latency: LatencyBook | None = None,
+        max_keys: int = 10_000,
     ) -> None:
         if prior_strength <= 0:
             raise ValueError("prior_strength must be > 0")
+        if max_keys < 1:
+            raise ValueError("max_keys must be >= 1")
+        self._max_keys = max_keys
         self.enabled = enabled
         self._base = base or QualityTable()
         self._strength = prior_strength
         self._latency = latency
-        self._counts: dict[tuple[str, str], tuple[float, float, int]] = {}
+        self._counts: OrderedDict[tuple[str, str], tuple[float, float, int]] = OrderedDict()
         self._lock = threading.Lock()
 
     def record_outcome(self, task: str, model: str, signal: Signal) -> None:
+        """Record one outcome signal for a task on a model."""
         if not self.enabled:
             return
         if signal.kind == "latency":
@@ -645,8 +741,12 @@ class InMemoryLearner:
                 (task, model), (prior * self._strength, (1 - prior) * self._strength, 0)
             )
             self._counts[(task, model)] = (a + d_a, b + d_b, n + 1)
+            self._counts.move_to_end((task, model))
+            while len(self._counts) > self._max_keys:
+                self._counts.popitem(last=False)  # least recently updated
 
     def get(self, task: str, key: str) -> QualityEntry | None:
+        """The learned estimate when enabled and seen, else the base table's entry."""
         base = self._base.get(task, key)
         if not self.enabled:
             return base
