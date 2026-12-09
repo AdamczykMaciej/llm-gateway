@@ -25,6 +25,22 @@ app-agnostic.
   private key file, rubric templates, aggregator with per-tag and A/B comparison, human
   calibration (agreement, Cohen's kappa) and a run log. It never calls a model by default.
 
+## 0.44.0
+
+Task-aware model router, phase 1 (`llm_gateway.task_router`). Additive and opt-in: `complete()`,
+`chat()`, `plan_chain()` and `provider_order` are unchanged, and with no `TaskProfile`
+`resolve_chain()` returns the chain as given. Design note: `docs/router.md`.
+
+- New `TaskProfile` / `TaskRegistry` (weights for quality, cost, latency; required features, context,
+  residency, allowed models) and `Candidate`.
+- New `route()` -> `RoutingDecision`: hard filters reuse policy, capabilities, lifecycle and the
+  breaker; score from a `QualityTable` (neutral 0.5 when missing), `pricing.py` and a `LatencyBook`
+  (prior + EWMA); deterministic tie-break; per-candidate reasons (`explain()`, `to_dict()`).
+- New `shadow_route()` / `ShadowResult`: the decision beside the app's real chain, emitted on the
+  span as `llm_gateway.router.*`; never changes the chain, never raises.
+- New learning hook `OutcomeRecorder` / `Signal` / `InMemoryLearner` (Beta update, off by default,
+  never auto-enabled).
+
 ## 0.43.0
 
 AI-output provenance (machine-readable "AI-generated" marking, for example EU AI Act Art. 50(2)).

@@ -2498,6 +2498,38 @@ Every app gets the same two protections from the library, opt-in and offline:
 4. **Test it.** `llm_gateway.injection_corpus.cases(category)` is a synthetic hostile-input corpus for your
    own test suite. None of this makes a model ignore injected text; the enforceable control stays the tool gate.
 
+## Task-aware router (`llm_gateway.task_router`)
+
+Pick the best `provider/model` per task instead of a fixed chain. Deterministic, offline, opt-in;
+see `docs/router.md` for the determinism table. The library holds no app names, keys or prompts.
+
+```python
+from llm_gateway import GatewayConfig
+from llm_gateway.task_router import (
+    Candidate, QualityTable, TaskProfile, route, shadow_route,
+)
+
+config = GatewayConfig()
+scoring = TaskProfile("scoring", quality=0.7, cost=0.2, latency=0.1, requires=("structured_output",))
+# Data the app owns (QualityTable.from_json(path) loads the same shape); optional.
+quality = QualityTable.from_mapping({"scoring": {"anthropic/claude-haiku-5-5": 0.8}})
+candidates = [Candidate("anthropic", "claude-haiku-5-5"), Candidate("openai", "gpt-5")]
+
+decision = route(scoring, candidates, config=config, quality=quality)
+decision.chain        # best first, then fallbacks
+print(decision.explain())   # per candidate: filtered (why) or score parts
+
+# Shadow mode: log what the router would pick, keep using your own chain.
+result = shadow_route(scoring, candidates, current=["anthropic/claude-haiku-5-5"], config=config)
+result.would_pick, result.differs   # also set on the span as llm_gateway.router.*
+```
+
+Filters come first (policy and region, features, `allowed_models`, `min_context_tokens`, retired
+models, open circuit breakers); the survivors are scored on quality (neutral 0.5 when unknown), cost
+(`pricing.py`) and latency (`LatencyBook`), with a stable tie-break. `resolve_chain(order, None)`
+returns `order` unchanged. `InMemoryLearner` (`record_outcome(task, model, Signal(...))`, Beta
+update) is off unless you set `enabled=True`.
+
 ## Guardrails, and what's deliberately not solved here
 
 What the gateway does:
