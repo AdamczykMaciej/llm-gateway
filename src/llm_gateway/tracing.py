@@ -13,7 +13,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 
 from opentelemetry import trace
@@ -301,5 +301,31 @@ def emit_attempt_span(
                     "llm_gateway.attempt": attempt,
                 },
             )
+    except Exception:  # noqa: BLE001 — tracing must never break the real request
+        pass
+
+
+def record_routing_decision(
+    span: trace.Span | None,
+    *,
+    task: str,
+    would_pick: str | None,
+    chain: Sequence[str],
+    current: Sequence[str],
+    differs: bool,
+    error: str | None = None,
+) -> None:
+    """Span attributes for a task-router shadow decision. Never raises; holds
+    no request content."""
+    if span is None:
+        return
+    try:
+        span.set_attribute("llm_gateway.router.task", task)
+        span.set_attribute("llm_gateway.router.would_pick", would_pick or "")
+        span.set_attribute("llm_gateway.router.chain", list(chain))
+        span.set_attribute("llm_gateway.router.current", list(current))
+        span.set_attribute("llm_gateway.router.differs", differs)
+        if error:
+            span.set_attribute("llm_gateway.router.error", error)
     except Exception:  # noqa: BLE001 — tracing must never break the real request
         pass
